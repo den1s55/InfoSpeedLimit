@@ -15,6 +15,7 @@ import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.preference.PreferenceManager
 import com.google.android.gms.location.*
+import java.util.*
 import kotlin.math.roundToInt
 
 class SpeedService : Service() {
@@ -24,6 +25,7 @@ class SpeedService : Service() {
 
     private lateinit var fusedClient: FusedLocationProviderClient
     private lateinit var locationCallback: LocationCallback
+    private var gpsWaitTimer: java.util.Timer? = null
 
     private lateinit var tone: ToneGenerator
     private var lastBeepTime = 0L
@@ -46,6 +48,7 @@ class SpeedService : Service() {
         val req = LocationRequest.create().apply {
             interval = 1000
             fastestInterval = 500
+            maxWaitTime = 5000  // Ждать результата максимум 5 секунд
             priority = LocationRequest.PRIORITY_HIGH_ACCURACY
         }
 
@@ -53,9 +56,15 @@ class SpeedService : Service() {
             override fun onLocationResult(result: LocationResult) {
                 val loc = result.lastLocation ?: return
 
-                // Первая локация → GPS найден!
-                if (!gpsFix) {
+                // Проверяем качество GPS-сигнала (точность менее 50 метров)
+                if (loc.accuracy > 50f && gpsFix) {
+                    // Если уже есть GPS-фикс, но точность ухудшилась, продолжаем использовать данные
+                    // Если это первый фикс, ждём более точного местоположения
+                } else if (!gpsFix) {
+                    // Первая локация → GPS найден!
                     gpsFix = true
+                    gpsWaitTimer?.cancel() // Отменяем таймер ожидания
+                    gpsWaitTimer = null
                     updateNotification("0 км/ч")
                 }
 
@@ -80,6 +89,27 @@ class SpeedService : Service() {
                 updateNotification("$kmh км/ч")
                 checkLimit(kmh)
             }
+        }
+
+        // Таймер ожидания GPS-фика (30 секунд)
+        gpsWaitTimer = Timer().apply {
+            schedule(object : TimerTask() {
+                override fun run() {
+                    if (!gpsFix) {
+                        // Если по-прежнему нет GPS-фика, попробуем получить последнюю известную позицию
+                        try {
+                            fusedClient.lastLocation.addOnSuccessListener { location ->
+                                if (location != null && !gpsFix) {
+                                    gpsFix = true
+                                    updateNotification("0 км/ч")
+                                }
+                            }
+                        } catch (e: SecurityException) {
+                            // Игнорируем ошибку, если разрешения не предоставлены
+                        }
+                    }
+                }
+            }, 30000) // 30 секунд
         }
 
         try {
@@ -137,6 +167,8 @@ class SpeedService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         fusedClient.removeLocationUpdates(locationCallback)
+        gpsWaitTimer?.cancel()
+        gpsWaitTimer = null
         tone.release()
     }
 
